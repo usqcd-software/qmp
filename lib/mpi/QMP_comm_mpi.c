@@ -290,53 +290,68 @@ static MPI_Op bop;
 static int op_inited=0;
 
 /**
- * This is a internal function which will be passed to MPI all reduce
+ * This is a internal function which will be passed to MPI all reduce.
+ * The reduction buffer is described to MPI as one element of a
+ * contiguous datatype of the user's buffer length, so MPI can never
+ * split it; it may still hand us several elements at once, so apply
+ * the user function to each of them.
  */
 static void
 qmp_bfunc_mpi(void* in, void* inout, int* len, MPI_Datatype* type)
 {
- _QMP_UNUSED_ARGUMENT(len);
- _QMP_UNUSED_ARGUMENT(type);
-  qmp_user_bfunc(inout, in);
+  int size, i;
+  MPI_Type_size(*type, &size);
+  for(i=0; i<*len; i++)
+    qmp_user_bfunc((char*)inout + (size_t)i*size, (char*)in + (size_t)i*size);
 }
 
 QMP_status_t
 QMP_comm_binary_reduction_mpi(QMP_comm_t comm, void *lbuffer, size_t count, QMP_binary_func bfunc)
 {
   QMP_status_t status = QMP_SUCCESS;
+  MPI_Datatype btype;
+  char *rbuffer;
+  int err;
   ENTER;
 
   QMP_assert(qmp_user_bfunc==NULL);
 
-  /* set up user binary reduction pointer */
-  qmp_user_bfunc = bfunc;
-
-  int err;
   if(!op_inited) {
     err = MPI_Op_create(qmp_bfunc_mpi, 1, &bop);
     if (err != MPI_SUCCESS) {
       QMP_error ("Cannot create MPI operator for binary reduction.\n");
+      status = (QMP_status_t)err;
       goto leave;
     }
     op_inited = 1;
   }
 
-  char *rbuffer;
-  QMP_alloc(rbuffer, char, count);
-
-  err = MPI_Allreduce(lbuffer,rbuffer,count, MPI_BYTE, bop, comm->mpicomm);
-
-  if(err != MPI_SUCCESS) status = (QMP_status_t)err;
-  else {
-    memcpy (lbuffer, rbuffer, count);
-    QMP_free(rbuffer);
+  /* One indivisible element of count bytes: with count MPI_BYTEs, MPI
+     may split the buffer between ranks and call the operator on
+     arbitrary byte ranges, which the user function cannot handle. */
+  err = MPI_Type_contiguous((int)count, MPI_BYTE, &btype);
+  if (err == MPI_SUCCESS) err = MPI_Type_commit(&btype);
+  if (err != MPI_SUCCESS) {
+    QMP_error ("Cannot create MPI datatype for binary reduction.\n");
+    status = (QMP_status_t)err;
+    goto leave;
   }
 
+  QMP_alloc(rbuffer, char, count);
+
+  /* set up user binary reduction pointer */
+  qmp_user_bfunc = bfunc;
+  err = MPI_Allreduce(lbuffer, rbuffer, 1, btype, bop, comm->mpicomm);
   /* signal end of the binary reduction session */
   qmp_user_bfunc = NULL;
 
-  return status;
+  if(err != MPI_SUCCESS) status = (QMP_status_t)err;
+  else memcpy (lbuffer, rbuffer, count);
+
+  QMP_free(rbuffer);
+  MPI_Type_free(&btype);
+
  leave:
   LEAVE;
-  return QMP_SUCCESS;
+  return status;
 }
